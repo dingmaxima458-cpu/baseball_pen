@@ -44,6 +44,33 @@ type LineupState = {
   teamName: string;
 };
 
+type SyncRole = "primary" | "viewer";
+type SyncStatus = "connecting" | "connected" | "offline";
+
+type SyncConfig = {
+  primaryKey: string;
+  requestedRole: SyncRole;
+  roomId: string;
+  wsUrl: string;
+};
+
+type ServerMessage =
+  | {
+      type: "room:joined";
+      roomId: string;
+      role: SyncRole;
+      state: unknown | null;
+    }
+  | {
+      type: "state:updated";
+      roomId: string;
+      state: unknown;
+    }
+  | {
+      type: "error";
+      message: string;
+    };
+
 const positions: FieldPosition[] = [
   { id: "P", label: "Pitcher", x: 50, y: 67 },
   { id: "C", label: "Catcher", x: 50, y: 89 },
@@ -59,6 +86,23 @@ const positions: FieldPosition[] = [
 
 const inningCount = 6;
 const storageKey = "baseball-pen-lineup-v3";
+
+function getSyncConfig(): SyncConfig {
+  const params = new URLSearchParams(window.location.search);
+  const team = params.get("team")?.trim() || "default-team";
+  const game = params.get("game")?.trim() || new Date().toISOString().slice(0, 10);
+  const requestedRole = params.get("role") === "primary" ? "primary" : "viewer";
+  const configuredUrl = import.meta.env.VITE_SYNC_WS_URL as string | undefined;
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const wsUrl = configuredUrl || `${protocol}//${window.location.hostname}:8787`;
+
+  return {
+    primaryKey: params.get("primaryKey") || "",
+    requestedRole,
+    roomId: `${team}:${game}`,
+    wsUrl,
+  };
+}
 
 function createEmptyAssignment(): Assignment {
   return Object.fromEntries(positions.map((position) => [position.id, ""])) as Assignment;
@@ -204,6 +248,23 @@ function getInitialState(): LineupState {
   }
 }
 
+function normalizeLineup(input: unknown): LineupState {
+  const fallback = createDefaultState();
+  const source = typeof input === "object" && input !== null ? (input as Partial<LineupState>) : {};
+  const players = Array.isArray(source.players) ? source.players.filter(Boolean) : fallback.players;
+  const activeInning = clampNumber(source.activeInning, 0, inningCount - 1);
+
+  return {
+    activeInning,
+    assignments: normalizeAssignments(source.assignments),
+    game: normalizeGame(players, source.game),
+    gameDate: source.gameDate || fallback.gameDate,
+    players,
+    playerStats: normalizeStats(players, source.playerStats),
+    teamName: source.teamName || fallback.teamName,
+  };
+}
+
 function parsePlayers(value: string): string[] {
   return Array.from(
     new Set(
@@ -277,12 +338,19 @@ function updateCurrentBatterStats(
 }
 
 export function App() {
+  const [syncConfig] = useState(() => getSyncConfig());
   const [lineup, setLineup] = useState<LineupState>(() => getInitialState());
   const [playersText, setPlayersText] = useState(() => getInitialState().players.join("\n"));
   const [copyLabel, setCopyLabel] = useState("Copy");
   const [isFieldExpanded, setIsFieldExpanded] = useState(false);
   const [rosterStatus, setRosterStatus] = useState("Saved");
+  const [syncRole, setSyncRole] = useState<SyncRole>("viewer");
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>("connecting");
   const fieldDisplayRef = useRef<HTMLDivElement>(null);
+  const socketRef = useRef<WebSocket | null>(null);
+  const lineupRef = useRef(lineup);
+  const applyingRemoteStateRef = useRef(false);
+  const lastPublishedStateRef = useRef("");
 
   const activeAssignment = lineup.assignments[lineup.activeInning] ?? createEmptyAssignment();
   const rosterDirty = playersText !== lineup.players.join("\n");
@@ -290,10 +358,121 @@ export function App() {
   const currentBatter = getCurrentBatter(lineup.game);
   const onDeck = battingOrderPlayers[getNextBatterIndex(lineup.game.battingOrder, lineup.game.currentBatter)] ?? "";
   const benchPlayers = lineup.players.filter((player) => !new Set(Object.values(activeAssignment).filter(Boolean)).has(player));
+  const canEdit = syncRole === "primary";
 
   useEffect(() => {
+    lineupRef.current = lineup;
     window.localStorage.setItem(storageKey, JSON.stringify(lineup));
-  }, [lineup]);
+
+    if (applyingRemoteStateRef.current) {
+      applyingRemoteStateRef.current = false;
+      return;
+    }
+
+    if (!canEdit || socketRef.current?.readyState !== WebSocket.OPEN) {
+      return;
+    }
+
+    const serializedState = JSON.stringify(lineup);
+
+    if (serializedState === lastPublishedStateRef.current) {
+      return;
+    }
+
+    lastPublishedStateRef.current = serializedState;
+    socketRef.current.send(
+      JSON.stringify({
+        type: "state:update",
+        roomId: syncConfig.roomId,
+        state: lineup,
+      }),
+    );
+  }, [canEdit, lineup, syncConfig.roomId]);
+
+  useEffect(() => {
+    const socket = new WebSocket(syncConfig.wsUrl);
+    socketRef.current = socket;
+    setSyncStatus("connecting");
+
+    socket.addEventListener("open", () => {
+      socket.send(
+        JSON.stringify({
+          type: "join",
+          roomId: syncConfig.roomId,
+          requestedRole: syncConfig.requestedRole,
+          primaryKey: syncConfig.primaryKey,
+        }),
+      );
+    });
+
+    socket.addEventListener("message", (event) => {
+      let message: ServerMessage;
+
+      try {
+        message = JSON.parse(event.data) as ServerMessage;
+      } catch {
+        return;
+      }
+
+      if (message.type === "room:joined") {
+        setSyncRole(message.role);
+        setSyncStatus("connected");
+
+        if (message.state) {
+          const nextLineup = normalizeLineup(message.state);
+          applyingRemoteStateRef.current = true;
+          lastPublishedStateRef.current = JSON.stringify(nextLineup);
+          setLineup(nextLineup);
+          setPlayersText(nextLineup.players.join("\n"));
+          setRosterStatus("Saved");
+          return;
+        }
+
+        if (message.role === "primary") {
+          const currentLineup = lineupRef.current;
+          lastPublishedStateRef.current = JSON.stringify(currentLineup);
+          socket.send(
+            JSON.stringify({
+              type: "state:update",
+              roomId: syncConfig.roomId,
+              state: currentLineup,
+            }),
+          );
+        }
+        return;
+      }
+
+      if (message.type === "state:updated") {
+        const nextLineup = normalizeLineup(message.state);
+        applyingRemoteStateRef.current = true;
+        lastPublishedStateRef.current = JSON.stringify(nextLineup);
+        setLineup(nextLineup);
+        setPlayersText(nextLineup.players.join("\n"));
+        setRosterStatus("Saved");
+        return;
+      }
+
+      if (message.type === "error") {
+        console.warn(message.message);
+      }
+    });
+
+    socket.addEventListener("close", () => {
+      if (socketRef.current === socket) {
+        socketRef.current = null;
+      }
+      setSyncStatus("offline");
+      setSyncRole("viewer");
+    });
+
+    socket.addEventListener("error", () => {
+      setSyncStatus("offline");
+    });
+
+    return () => {
+      socket.close();
+    };
+  }, [syncConfig.primaryKey, syncConfig.requestedRole, syncConfig.roomId, syncConfig.wsUrl]);
 
   useEffect(() => {
     function syncFullscreenState() {
@@ -565,6 +744,15 @@ export function App() {
           </button>
         </header>
 
+        <div className={`sync-banner ${syncStatus}`}>
+          <div>
+            <span>{syncStatus === "connected" ? "Synced" : syncStatus === "connecting" ? "Connecting" : "Offline"}</span>
+            <strong>{syncRole === "primary" ? "Primary" : "View Only"}</strong>
+          </div>
+          <p>{syncConfig.roomId}</p>
+        </div>
+
+        <fieldset className="editing-shell" disabled={!canEdit}>
         <div className="game-controls">
           <label>
             Team
@@ -839,6 +1027,7 @@ export function App() {
             </button>
           </div>
         </section>
+        </fieldset>
       </section>
 
       <section className="field-panel" aria-label="Baseball field view">
